@@ -10,17 +10,28 @@
 4. 补录/更正实测（POST /lighting-records，带 amounts）→ 同场最新读数替换
    原扣量，同事务重排；
 5. 若已用量 + 剩余必开场预计用量超额：照常记账，撤下旧计划并指出超额展品。
+
+所有金额/额度均按录入十进制值精确存储和计算；HTTP JSON 中仍为 number。
 """
 from __future__ import annotations
 
 import os
 import sqlite3
-from datetime import date, datetime, timezone
+from datetime import date
+from decimal import Decimal
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 
 from .db import connect, init_db, tx
-from .planner import EPS, select_optional_sessions
+from .decimal_utils import (
+    ZERO,
+    DecimalJSONResponse,
+    DecimalJSONRoute,
+    decimal_text,
+    exact_sum,
+    to_decimal,
+)
+from .planner import select_optional_sessions
 from .schemas import (
     ExhibitIn,
     ExhibitStatus,
@@ -37,6 +48,8 @@ DB_PATH = os.environ.get("APP_DB", "./data/exhibition.db")
 
 
 def _now() -> str:
+    from datetime import datetime, timezone
+
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
@@ -51,19 +64,21 @@ def _load_exhibits(conn: sqlite3.Connection) -> dict[str, sqlite3.Row]:
     return {r["code"]: r for r in rows}
 
 
-def _usage(conn: sqlite3.Connection, day: str) -> dict[str, float]:
-    """当天已用量 = 各场 active 亮灯记录之和。"""
+def _usage(conn: sqlite3.Connection, day: str) -> dict[str, Decimal]:
+    """当天已用量 = 各场 active 亮灯记录之和；逐笔按 Decimal 精确累加。"""
     rows = conn.execute(
         """
-        SELECT ra.exhibit_code AS code, COALESCE(SUM(ra.amount), 0) AS total
+        SELECT ra.exhibit_code AS code, ra.amount AS amount
         FROM lighting_records lr
         JOIN record_amounts ra ON ra.record_id = lr.id
         WHERE lr.day = ? AND lr.active = 1
-        GROUP BY ra.exhibit_code
         """,
         (day,),
     ).fetchall()
-    return {r["code"]: float(r["total"]) for r in rows}
+    amounts: dict[str, list[Decimal]] = {}
+    for r in rows:
+        amounts.setdefault(r["code"], []).append(to_decimal(r["amount"]))
+    return {code: exact_sum(values) for code, values in amounts.items()}
 
 
 def _load_sessions(conn: sqlite3.Connection, day: str) -> list[dict]:
@@ -73,9 +88,11 @@ def _load_sessions(conn: sqlite3.Connection, day: str) -> list[dict]:
     est_rows = conn.execute(
         "SELECT * FROM session_estimates WHERE day = ?", (day,)
     ).fetchall()
-    estimates: dict[str, dict[str, float]] = {}
+    estimates: dict[str, dict[str, Decimal]] = {}
     for r in est_rows:
-        estimates.setdefault(r["session_code"], {})[r["exhibit_code"]] = float(r["amount"])
+        estimates.setdefault(r["session_code"], {})[r["exhibit_code"]] = to_decimal(
+            r["amount"]
+        )
     return [
         {
             "code": s["code"],
@@ -97,23 +114,24 @@ def _completed_codes(conn: sqlite3.Connection, day: str) -> set[str]:
 
 def _exhibit_status(
     exhibits: dict[str, sqlite3.Row],
-    used: dict[str, float],
-    committed: dict[str, float],
+    used: dict[str, Decimal],
+    committed: dict[str, Decimal],
 ) -> list[ExhibitStatus]:
     out = []
     for code, ex in exhibits.items():
-        u = used.get(code, 0.0)
-        c = committed.get(code, 0.0)
-        quota = float(ex["daily_quota"])
+        u = used.get(code, ZERO)
+        c = committed.get(code, ZERO)
+        quota = to_decimal(ex["daily_quota"])
+        remaining = exact_sum([quota, -u])
         out.append(
             ExhibitStatus(
                 code=code,
                 name=ex["name"],
                 daily_quota=quota,
-                used=round(u, 6),
-                committed_mandatory=round(c, 6),
-                remaining=round(quota - u, 6),
-                over_quota=(u + c) > quota + EPS,
+                used=u,
+                committed_mandatory=c,
+                remaining=remaining,
+                over_quota=exact_sum([u, c]) > quota,
             )
         )
     return out
@@ -134,7 +152,12 @@ def _plan_out(conn: sqlite3.Connection, plan_row: sqlite3.Row) -> PlanOut:
         day=plan_row["day"],
         status=plan_row["status"],
         reason=plan_row["reason"],
-        items=[PlanItem(session_code=i["session_code"], seq=i["seq"], kind=i["kind"]) for i in items],
+        items=[
+            PlanItem(
+                session_code=i["session_code"], seq=i["seq"], kind=i["kind"]
+            )
+            for i in items
+        ],
     )
 
 
@@ -149,7 +172,7 @@ def _active_plan(conn: sqlite3.Connection, day: str) -> sqlite3.Row | None:
 def _replan(conn: sqlite3.Connection, day: str) -> PlanResult:
     """在事务内调用：按当前已用量重排当天计划；超额则撤下旧计划。"""
     exhibits = _load_exhibits(conn)
-    quotas = {c: float(e["daily_quota"]) for c, e in exhibits.items()}
+    quotas = {c: to_decimal(e["daily_quota"]) for c, e in exhibits.items()}
     used = _usage(conn, day)
     completed = _completed_codes(conn, day)
     remaining = [s for s in _load_sessions(conn, day) if s["code"] not in completed]
@@ -157,10 +180,10 @@ def _replan(conn: sqlite3.Connection, day: str) -> PlanResult:
     optional = [s for s in remaining if not s["mandatory"]]
 
     # 剩余必开场的预计占用
-    committed: dict[str, float] = {}
+    committed: dict[str, Decimal] = {}
     for s in mandatory:
         for code, amount in s["estimates"].items():
-            committed[code] = committed.get(code, 0.0) + amount
+            committed[code] = exact_sum([committed.get(code, ZERO), amount])
 
     status_list = _exhibit_status(exhibits, used, committed)
     over = [st for st in status_list if st.over_quota]
@@ -173,9 +196,15 @@ def _replan(conn: sqlite3.Connection, day: str) -> PlanResult:
                 "UPDATE plans SET status = 'withdrawn', reason = ? WHERE id = ?",
                 ("超额撤下: " + ",".join(st.code for st in over), current["id"]),
             )
-        return PlanResult(plan_status="withdrawn", plan=None, over_quota_exhibits=over)
+        return PlanResult(
+            plan_status="withdrawn", plan=None, over_quota_exhibits=over
+        )
 
-    chosen = select_optional_sessions(optional, {c: used.get(c, 0.0) + committed.get(c, 0.0) for c in quotas}, quotas)
+    base = {
+        code: exact_sum([used.get(code, ZERO), committed.get(code, ZERO)])
+        for code in quotas
+    }
+    chosen = select_optional_sessions(optional, base, quotas)
 
     if current is not None:
         conn.execute(
@@ -212,12 +241,18 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
     app = FastAPI(
         title="纸本展品解说场亮灯计划",
-        version="1.0.0",
+        version="1.1.0",
         description="登记光照额度与解说场次，自动排定可全程亮灯的场次；"
-        "亮灯记账、实测补录/更正与重排在同一事务生效。",
+        "额度与用量按录入十进制值精确核算；亮灯记账、实测补录/更正与重排在同一事务生效。",
     )
+    # 必须在注册业务路由前替换，使 POST JSON 中的小数按 Decimal 词面解析。
+    app.router.route_class = DecimalJSONRoute
     app.state.db_path = db_path
-    init_db(connect(db_path))
+    init_conn = connect(db_path)
+    try:
+        init_db(init_conn)
+    finally:
+        init_conn.close()
 
     def get_conn():
         conn = connect(app.state.db_path)
@@ -237,22 +272,32 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
             with tx(conn):
                 conn.execute(
                     "INSERT INTO exhibits(code, name, daily_quota) VALUES (?, ?, ?)",
-                    (body.code, body.name, body.daily_quota),
+                    (body.code, body.name, decimal_text(body.daily_quota)),
                 )
         except sqlite3.IntegrityError:
             raise HTTPException(409, f"展品 {body.code} 已存在")
-        return {"code": body.code, "name": body.name, "daily_quota": body.daily_quota}
+        return DecimalJSONResponse(
+            {
+                "code": body.code,
+                "name": body.name,
+                "daily_quota": body.daily_quota,
+            },
+            status_code=201,
+        )
 
     @app.get("/exhibits", response_model=list[ExhibitStatus], tags=["exhibits"])
     def list_exhibits(day: str = DayParam, conn=Depends(get_conn)):
         """各展品当天额度、已用量与剩余额度。"""
         exhibits = _load_exhibits(conn)
-        return _exhibit_status(exhibits, _usage(conn, day), {})
+        statuses = _exhibit_status(exhibits, _usage(conn, day), {})
+        return DecimalJSONResponse(statuses)
 
     # ------------------------------------------------------------ 场次
 
     @app.post("/sessions", status_code=201, tags=["sessions"])
-    def create_sessions(body: list[SessionIn], day: str = DayParam, conn=Depends(get_conn)):
+    def create_sessions(
+        body: list[SessionIn], day: str = DayParam, conn=Depends(get_conn)
+    ):
         """批量登记当天解说场次（累计不超过 18 场），登记后自动重排计划。"""
         exhibits = _load_exhibits(conn)
         if not body:
@@ -266,8 +311,10 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         for s in body:
             unknown = set(s.estimates) - set(exhibits)
             if unknown:
-                raise HTTPException(400, f"场次 {s.code} 引用了未登记的展品: {sorted(unknown)}")
-            if any(v < 0 for v in s.estimates.values()):
+                raise HTTPException(
+                    400, f"场次 {s.code} 引用了未登记的展品: {sorted(unknown)}"
+                )
+            if any(v < ZERO for v in s.estimates.values()):
                 raise HTTPException(400, f"场次 {s.code} 预计用量不能为负")
 
         with tx(conn):
@@ -275,7 +322,9 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
                 "SELECT COUNT(*) AS n FROM sessions WHERE day = ?", (day,)
             ).fetchone()["n"]
             if existing + len(body) > MAX_SESSIONS_PER_DAY:
-                raise HTTPException(400, f"当天场次累计不得超过 {MAX_SESSIONS_PER_DAY} 场")
+                raise HTTPException(
+                    400, f"当天场次累计不得超过 {MAX_SESSIONS_PER_DAY} 场"
+                )
             try:
                 for s in body:
                     conn.execute(
@@ -287,12 +336,17 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
                         conn.execute(
                             "INSERT INTO session_estimates(day, session_code, exhibit_code, amount)"
                             " VALUES (?, ?, ?, ?)",
-                            (day, s.code, ex_code, amount),
+                            (day, s.code, ex_code, decimal_text(amount)),
                         )
             except sqlite3.IntegrityError as e:
-                raise HTTPException(409, f"场次编码或顺序与已有场次冲突: {e}")
+                raise HTTPException(
+                    409, f"场次编码或顺序与已有场次冲突: {e}"
+                )
             result = _replan(conn, day)
-        return {"day": day, "created": len(body), "plan_result": result}
+        return DecimalJSONResponse(
+            {"day": day, "created": len(body), "plan_result": result},
+            status_code=201,
+        )
 
     @app.get("/sessions", response_model=list[SessionOut], tags=["sessions"])
     def list_sessions(day: str = DayParam, conn=Depends(get_conn)):
@@ -303,10 +357,11 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         in_plan: dict[str, str] = {}
         if plan is not None:
             rows = conn.execute(
-                "SELECT session_code, kind FROM plan_items WHERE plan_id = ?", (plan["id"],)
+                "SELECT session_code, kind FROM plan_items WHERE plan_id = ?",
+                (plan["id"],),
             ).fetchall()
             in_plan = {r["session_code"]: r["kind"] for r in rows}
-        return [
+        result = [
             SessionOut(
                 code=s["code"],
                 seq=s["seq"],
@@ -317,11 +372,14 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
             )
             for s in sessions
         ]
+        return DecimalJSONResponse(result)
 
     # ------------------------------------------------------------ 亮灯记录
 
     @app.post("/lighting-records", status_code=201, tags=["lighting"])
-    def create_lighting_record(body: LightingRecordIn, day: str = DayParam, conn=Depends(get_conn)):
+    def create_lighting_record(
+        body: LightingRecordIn, day: str = DayParam, conn=Depends(get_conn)
+    ):
         """登记亮过的场次 / 补录、更正实测。
 
         - 不带 amounts：按该场预计用量记账（kind=estimated）；
@@ -330,19 +388,26 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         记账与重排在同一事务提交；若已用量加剩余必开场预计用量超额，
         照常记账，撤下旧计划并返回超额展品。
         """
-        if body.amounts is not None and any(v < 0 for v in body.amounts.values()):
+        if body.amounts is not None and any(
+            v < ZERO for v in body.amounts.values()
+        ):
             raise HTTPException(400, "实测读数不能为负")
         with tx(conn):
             session = conn.execute(
-                "SELECT * FROM sessions WHERE day = ? AND code = ?", (day, body.session_code)
+                "SELECT * FROM sessions WHERE day = ? AND code = ?",
+                (day, body.session_code),
             ).fetchone()
             if session is None:
-                raise HTTPException(404, f"当天不存在场次 {body.session_code}")
+                raise HTTPException(
+                    404, f"当天不存在场次 {body.session_code}"
+                )
             exhibits = _load_exhibits(conn)
             if body.amounts is not None:
                 unknown = set(body.amounts) - set(exhibits)
                 if unknown:
-                    raise HTTPException(400, f"读数引用了未登记的展品: {sorted(unknown)}")
+                    raise HTTPException(
+                        400, f"读数引用了未登记的展品: {sorted(unknown)}"
+                    )
 
             prev = conn.execute(
                 "SELECT * FROM lighting_records WHERE day = ? AND session_code = ? AND active = 1",
@@ -357,20 +422,28 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
                 replaced = {
                     "record_id": prev["id"],
                     "kind": prev["kind"],
-                    "amounts": {r["exhibit_code"]: float(r["amount"]) for r in rows},
+                    "amounts": {
+                        r["exhibit_code"]: to_decimal(r["amount"]) for r in rows
+                    },
                 }
-                conn.execute("UPDATE lighting_records SET active = 0 WHERE id = ?", (prev["id"],))
+                conn.execute(
+                    "UPDATE lighting_records SET active = 0 WHERE id = ?",
+                    (prev["id"],),
+                )
 
             if body.amounts is None:
                 kind = "estimated"
                 rows = conn.execute(
-                    "SELECT exhibit_code, amount FROM session_estimates WHERE day = ? AND session_code = ?",
+                    "SELECT exhibit_code, amount FROM session_estimates "
+                    "WHERE day = ? AND session_code = ?",
                     (day, body.session_code),
                 ).fetchall()
-                amounts = {r["exhibit_code"]: float(r["amount"]) for r in rows}
+                amounts = {
+                    r["exhibit_code"]: to_decimal(r["amount"]) for r in rows
+                }
             else:
                 kind = "actual"
-                amounts = {k: float(v) for k, v in body.amounts.items()}
+                amounts = {k: to_decimal(v) for k, v in body.amounts.items()}
 
             cur = conn.execute(
                 "INSERT INTO lighting_records(day, session_code, kind, note, active, created_at)"
@@ -380,21 +453,25 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
             record_id = cur.lastrowid
             for ex_code, amount in amounts.items():
                 conn.execute(
-                    "INSERT INTO record_amounts(record_id, exhibit_code, amount) VALUES (?, ?, ?)",
-                    (record_id, ex_code, amount),
+                    "INSERT INTO record_amounts(record_id, exhibit_code, amount) "
+                    "VALUES (?, ?, ?)",
+                    (record_id, ex_code, decimal_text(amount)),
                 )
             plan_result = _replan(conn, day)
             usage = _usage(conn, day)
-        return {
-            "record_id": record_id,
-            "day": day,
-            "session_code": body.session_code,
-            "kind": kind,
-            "applied_amounts": amounts,
-            "replaced": replaced,
-            "usage_after": usage,
-            "plan_result": plan_result,
-        }
+        return DecimalJSONResponse(
+            {
+                "record_id": record_id,
+                "day": day,
+                "session_code": body.session_code,
+                "kind": kind,
+                "applied_amounts": amounts,
+                "replaced": replaced,
+                "usage_after": usage,
+                "plan_result": plan_result,
+            },
+            status_code=201,
+        )
 
     @app.get("/lighting-records", tags=["lighting"])
     def list_lighting_records(day: str = DayParam, conn=Depends(get_conn)):
@@ -410,10 +487,12 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
             """,
             (day,),
         ).fetchall()
-        by_record: dict[int, dict[str, float]] = {}
+        by_record: dict[int, dict[str, Decimal]] = {}
         for r in amounts:
-            by_record.setdefault(r["record_id"], {})[r["exhibit_code"]] = float(r["amount"])
-        return [
+            by_record.setdefault(r["record_id"], {})[r["exhibit_code"]] = to_decimal(
+                r["amount"]
+            )
+        result = [
             {
                 "record_id": r["id"],
                 "session_code": r["session_code"],
@@ -425,6 +504,7 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
             }
             for r in records
         ]
+        return DecimalJSONResponse(result)
 
     # ------------------------------------------------------------ 计划与总览
 
@@ -432,7 +512,8 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
     def current_plan(day: str = DayParam, conn=Depends(get_conn)):
         """当前生效的亮灯计划；超额被撤下时为 null。"""
         plan = _active_plan(conn, day)
-        return _plan_out(conn, plan) if plan is not None else None
+        payload = _plan_out(conn, plan) if plan is not None else None
+        return DecimalJSONResponse(payload)
 
     @app.get("/status", tags=["plan"])
     def status(day: str = DayParam, conn=Depends(get_conn)):
@@ -440,20 +521,25 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         exhibits = _load_exhibits(conn)
         used = _usage(conn, day)
         completed = _completed_codes(conn, day)
-        remaining = [s for s in _load_sessions(conn, day) if s["code"] not in completed]
-        committed: dict[str, float] = {}
-        for s in remaining:
+        remaining_sessions = [
+            s for s in _load_sessions(conn, day) if s["code"] not in completed
+        ]
+        committed: dict[str, Decimal] = {}
+        for s in remaining_sessions:
             if s["mandatory"]:
                 for code, amount in s["estimates"].items():
-                    committed[code] = committed.get(code, 0.0) + amount
+                    committed[code] = exact_sum(
+                        [committed.get(code, ZERO), amount]
+                    )
         ex_status = _exhibit_status(exhibits, used, committed)
         plan = _active_plan(conn, day)
-        return {
+        payload = {
             "day": day,
             "exhibits": ex_status,
             "plan": _plan_out(conn, plan) if plan is not None else None,
             "over_quota_exhibits": [st for st in ex_status if st.over_quota],
         }
+        return DecimalJSONResponse(payload)
 
     return app
 
